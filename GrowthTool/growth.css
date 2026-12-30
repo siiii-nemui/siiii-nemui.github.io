@@ -283,6 +283,12 @@
 
 /* 画面幅が狭い時（スマホ・タブレット等）の調整 */
 @media (max-width: 900px) {
+  /* 余白を含めて画面幅に収める */
+  .sidebar {
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
   /* ログが横にはみ出さないように調整 */
   .log-line {
     white-space: normal; /* 折り返しを許可 */
