@@ -27,8 +27,8 @@
         <h1 class="tool-title">CoC6 成長チェックツール</h1>
 
         <div class="upload-section">
-          <input type="file" id="log-file" accept=".html" />
-          <span>ココフォリアのログ(.html)を選択</span>
+          <input type="file" id="log-file" accept=".html,.json,.zip" />
+          <span>ココフォリアのログ(.html / .json / .zip)を選択</span>
         </div>
 
         <div class="display-mode-controls">
@@ -155,6 +155,14 @@
       <h3>更新履歴</h3>
       <div class="history-container">
         <ul>
+          <li>
+            <strong>2026/12/30</strong> -
+            ココフォリアの新しいログ形式（JSON、HTMLのzip）に対応
+          </li>
+          <li>
+            <strong>2026/12/30</strong> -
+            目標値が計算式（CCB&lt;=17*5など）の時に判定を誤るバグを修正
+          </li>
           <li>
             <strong>2026/10/09</strong> -
             複数回ロール（X3・rep3表記、【】なし、RES(B)/CBR(B)）が判定されないバグを修正

@@ -78,31 +78,154 @@ function changeDisplayMode(mode) {
   applyFilters();
 }
 
-document.getElementById("log-file").addEventListener("change", function (e) {
-  const file = e.target.files[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = (event) => {
-    processLog(event.target.result);
+document
+  .getElementById("log-file")
+  .addEventListener("change", async function (e) {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      processLog(await readLogMessages(file));
+    } catch (err) {
+      console.error(err);
+      alert("ログを読み込めませんでした。\n" + err.message);
+    }
+  });
+
+// ファイルの種類（.html / .json / .zip）に応じて発言の一覧を取り出す
+// 発言は { tab, name, body, text, canBeDice } の形にそろえる
+async function readLogMessages(file) {
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  // zipは先頭が「PK」で始まる
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b) {
+    const htmlTexts = await extractHtmlFromZip(buffer);
+    return htmlTexts.flatMap(parseHtmlLog);
+  }
+  const content = new TextDecoder().decode(buffer);
+  return /^\s*\{/.test(content) ? parseJsonLog(content) : parseHtmlLog(content);
+}
+
+// HTMLログ（旧形式：<p>の羅列 / 新形式：<article class="message">）
+function parseHtmlLog(htmlContent) {
+  const doc = new DOMParser().parseFromString(htmlContent, "text/html");
+  const articles = doc.querySelectorAll("article.message");
+
+  if (articles.length === 0) {
+    return [...doc.querySelectorAll("p")]
+      .map((p) => p.textContent.trim())
+      .filter(Boolean)
+      .map((text) => {
+        const headerMatch = text.match(/^\[(.*?)\]\s*(.*?)\s*:\s*(.*)/s);
+        if (!headerMatch) return { text, canBeDice: false };
+        const [, tab, name, body] = headerMatch;
+        return { tab, name, body, text, canBeDice: true };
+      });
+  }
+
+  return [...articles].map((article) => {
+    article.querySelectorAll("br").forEach((br) => br.replaceWith(" "));
+    const getText = (selector) =>
+      article.querySelector(selector)?.textContent.trim() ?? "";
+    return createMessage(
+      getText(".channel-name").replace(/^\[(.*)\]$/s, "$1"),
+      article.classList.contains("system") ? "system" : getText(".speaker"),
+      getText(".message-text"),
+      getText(".roll-result"),
+    );
+  });
+}
+
+// JSONログ
+function parseJsonLog(jsonContent) {
+  const { messages } = JSON.parse(jsonContent);
+  if (!Array.isArray(messages)) {
+    throw new Error("ココフォリアのログではないJSONファイルです。");
+  }
+  return messages.map((msg) => {
+    // 本文だけHTMLとして書き出されている（&lt; や <br> を含む）
+    const doc = new DOMParser().parseFromString(msg.text ?? "", "text/html");
+    doc.querySelectorAll("br").forEach((br) => br.replaceWith(" "));
+    return createMessage(
+      msg.channelName || msg.channel || "",
+      (msg.name ?? "").trim(),
+      doc.body.textContent.trim(),
+      (msg.extend?.roll?.result ?? "").trim(),
+    );
+  });
+}
+
+// 新形式の発言を、旧形式と同じ「コマンド 結果」の並びにそろえる
+function createMessage(tab, name, command, result) {
+  const body = `${command} ${result}`.trim();
+  return {
+    tab,
+    name,
+    body,
+    text: `[${tab}] ${name} : ${body}`,
+    canBeDice: result !== "",
   };
-  reader.readAsText(file);
-});
+}
+
+// zipからHTMLログを取り出す
+// 全タブ入りの[すべて]があればそれだけを、なければ各タブのHTMLをすべて返す
+async function extractHtmlFromZip(buffer) {
+  const view = new DataView(buffer);
+  // 末尾にある終端レコードを探し、そこからファイル一覧をたどる
+  let end = buffer.byteLength - 22;
+  while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) end--;
+  if (end < 0) throw new Error("zipファイルが壊れている可能性があります。");
+
+  const entries = [];
+  let pos = view.getUint32(end + 16, true);
+  for (let i = view.getUint16(end + 10, true); i > 0; i--) {
+    const nameLength = view.getUint16(pos + 28, true);
+    entries.push({
+      name: new TextDecoder().decode(new Uint8Array(buffer, pos + 46, nameLength)),
+      method: view.getUint16(pos + 10, true),
+      size: view.getUint32(pos + 20, true),
+      offset: view.getUint32(pos + 42, true),
+    });
+    pos +=
+      46 +
+      nameLength +
+      view.getUint16(pos + 30, true) +
+      view.getUint16(pos + 32, true);
+  }
+
+  const htmlEntries = entries.filter((entry) => /\.html$/i.test(entry.name));
+  if (htmlEntries.length === 0) {
+    throw new Error("zipの中にHTMLログが見つかりませんでした。");
+  }
+  const allTabs = htmlEntries.find((entry) =>
+    /\[(?:すべて|all)\]\.html$/i.test(entry.name),
+  );
+
+  return Promise.all(
+    (allTabs ? [allTabs] : htmlEntries).map(({ method, size, offset }) => {
+      const start =
+        offset +
+        30 +
+        view.getUint16(offset + 26, true) +
+        view.getUint16(offset + 28, true);
+      const data = new Blob([new Uint8Array(buffer, start, size)]);
+      if (method === 0) return data.text();
+      if (method !== 8) throw new Error("対応していない圧縮方式のzipです。");
+      return new Response(
+        data.stream().pipeThrough(new DecompressionStream("deflate-raw")),
+      ).text();
+    }),
+  );
+}
 
 // ログ解析（カッコ付きCCBや複数回ロールに対応）
-function processLog(htmlContent) {
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(htmlContent, "text/html");
-  const messages = doc.querySelectorAll("p");
+function processLog(messages) {
   rawLogData = [];
   userOrder = []; // 人物一覧（並び順・表示設定）をリセット
   document.getElementById("user-list").innerHTML = ""; // 画面上の人物リスト表示もクリア
 
   messages.forEach((msg, index) => {
-    const text = msg.textContent.trim();
-    if (!text) return;
-
-    const headerMatch = text.match(/^\[(.*?)\]\s*(.*?)\s*:\s*(.*)/s);
-    if (!headerMatch) {
+    const { tab, name, body, text } = msg;
+    if (!msg.canBeDice) {
       rawLogData.push({
         isDice: false,
         fullText: text,
@@ -110,7 +233,6 @@ function processLog(htmlContent) {
       });
       return;
     }
-    const [_, tab, name, body] = headerMatch;
 
     // 複数回ロール（x3 / X3 / rep3 / repeat3 CCB<=50 【目星】 など）
     // 出力は「コマンド #1 (1D100<=50) ＞ 23 ＞ 成功 #2 ...」の形式
@@ -165,7 +287,10 @@ function processLog(htmlContent) {
           lineIndex: index,
         });
       } else if (singleMatch) {
-        const [__, detail, target, value, status] = singleMatch;
+        const [__, detail, commandTarget, value, status] = singleMatch;
+        // CCB<=17*5 のような計算式に備え、結果側の (1D100<=85) の値を優先する
+        const target =
+          detail.match(/\(1D100<=(-?\d+)\)/i)?.[1] ?? commandTarget;
         rawLogData.push({
           isDice: true,
           tab,
@@ -376,6 +501,9 @@ function applyFilters() {
 }
 
 function getFinalType(detail, target, value, status) {
+  // 目標値が100を超えていても、致命的失敗と出ていればそれに従う
+  if (status.includes("致命的失敗")) return "fumble";
+
   // 1. まず「成功したかどうか」を大前提にする
   const isSuccess = value <= target;
 
